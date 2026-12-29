@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 
 pub(super) struct Image {
+    pub bounds: RectI,
     pub w: usize,
     pub h: usize,
     pub px: Vec<u32>,
@@ -107,7 +108,7 @@ pub(super) fn read_window(hwnd: HWND, r: RectI, full: bool) -> Option<Image> {
         .flat_map(|row| row[row.len()/8..row.len()*7/8].iter().step_by(7));
     let first = pixels[pixels.len()/2 + w as usize/2] & 0xffffff;
     if samples.filter(|v| **v & 0xffffff != first).take(8).count() < 8 { return None; }
-    Some(Image { w: w as usize, h: h as usize, px: pixels.to_vec() })
+    Some(Image { bounds: r, w: w as usize, h: h as usize, px: pixels.to_vec() })
 }
 
 // A stuck client cannot spawn more workers or indefinitely block the dock.

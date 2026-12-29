@@ -94,7 +94,12 @@ impl Drop for Context {
     fn drop(&mut self) { unsafe { self.0.ClearState(); self.0.Flush(); } }
 }
 
+#[cfg(test)]
 pub(super) fn animate(pic: Option<&Image>, icon: RectI, end: RectI, opening: bool, pace: f32, id: u64) -> Result<()> {
+    present(pic, icon, end, opening, pace, id, &mut || None)
+}
+
+pub(super) fn present(pic: Option<&Image>, icon: RectI, end: RectI, opening: bool, pace: f32, id: u64, restore: &mut dyn FnMut() -> Option<isize>) -> Result<()> {
     let mut guard = ENGINE.lock().map_err(|_| Error::from_hresult(E_FAIL))?;
     if SERIAL.load(Ordering::Relaxed) != id { return Ok(()); }
     if guard.as_ref().is_some_and(|e| unsafe { e.dev.GetDeviceRemovedReason() }.is_err()) {
@@ -150,9 +155,12 @@ pub(super) fn animate(pic: Option<&Image>, icon: RectI, end: RectI, opening: boo
             dest.copy_from_slice(&[(r.left-x) as f32, (r.top-y) as f32, (r.right-x) as f32, (r.bottom-y) as f32]);
         }
         data[9] = if pic.is_none() { 1. } else { 0. };
+        data[10] = 1.;
         let duration = if opening { 0.36 } else { 0.29 } * pace;
         let start = Instant::now();
         let mut shown = false;
+        let mut started = false;
+        let mut target_window = None;
         #[cfg(test)]
         let mut stamps = Vec::new();
         #[cfg(test)]
@@ -176,7 +184,39 @@ pub(super) fn animate(pic: Option<&Image>, icon: RectI, end: RectI, opening: boo
             if !shown { let _ = ShowWindow(popup.0, SW_SHOWNOACTIVATE); shown = true; }
             #[cfg(test)]
             stamps.push(start.elapsed().as_micros());
+            // Start Windows underneath the nearly full preview. Keep the
+            // swap chain alive until the restored client has reached DWM.
+            if opening && pic.is_some() && !started && clock >= 0.94 {
+                started = true;
+                target_window = restore();
+            }
             if clock >= 1. { break; }
+        }
+        if let Some(raw) = target_window {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::Graphics::Dwm::DwmFlush;
+            let hwnd = HWND(raw as *mut _);
+            let hold = Instant::now();
+            let mut ready = None;
+            while hold.elapsed().as_millis() < 260 && SERIAL.load(Ordering::Relaxed) == id {
+                if !IsWindow(Some(hwnd)).as_bool() { break; }
+                if !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() {
+                    let since = ready.get_or_insert_with(Instant::now);
+                    if since.elapsed().as_millis() >= 150 { break; }
+                } else if ready.is_some() { break; }
+                DwmFlush()?;
+            }
+            let fade = Instant::now();
+            while SERIAL.load(Ordering::Relaxed) == id {
+                if WaitForSingleObject(wait.0, 60) != WAIT_OBJECT_0 { break; }
+                let p = (fade.elapsed().as_secs_f32() / 0.055).min(1.);
+                data[10] = 1. - super::smooth(p);
+                ctx.UpdateSubresource(&engine.constants, 0, None, data.as_ptr().cast(), 0, 0);
+                ctx.OMSetRenderTargets(Some(std::slice::from_ref(&rtv)), None);
+                ctx.Draw(3, 0);
+                chain.Present(1, DXGI_PRESENT(0)).ok()?;
+                if p >= 1. { break; }
+            }
         }
         #[cfg(test)]
         println!("GPU {} frames in {} us, max interval {} us", stamps.len(), start.elapsed().as_micros(),

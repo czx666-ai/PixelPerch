@@ -72,8 +72,10 @@ impl Drop for Popup {
     }
 }
 
-fn render(pic: Option<&source::Image>, icon: RectI, end: RectI, opening: bool, pace: f32, id: u64) {
-    let result = gpu::animate(pic, icon, end, opening, pace, id);
+fn render(pic: Option<&source::Image>, icon: RectI, end: RectI, opening: bool, pace: f32, id: u64, mut restore: impl FnMut() -> Option<isize>) {
+    let result = gpu::present(pic, icon, end, opening, pace, id, &mut restore);
+    // Also handle a missing texture or GPU failure before the final frame.
+    if opening { restore(); }
     if result.is_err() { crate::log::debug("Genie: GPU unavailable"); }
     // Optional local diagnosis. No process names, titles or image data.
     if std::env::var_os("PIXELPERCH_GENIE_DIAGNOSTICS").is_some() {
@@ -90,7 +92,7 @@ pub(super) fn launch(icon: RectI, screen: RectI) {
         let pace = super::pace();
         let id = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = std::thread::Builder::new().name("launch sheet".into()).spawn(move || {
-            render(None, icon, end, true, pace, id);
+            render(None, icon, end, true, pace, id, || None);
         });
     }
 }
@@ -111,15 +113,32 @@ pub(super) fn window(h: isize, icon: Option<RectI>, opening: bool) -> bool {
     let id = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
     let pid = winwatch::pid_of(h);
     let picture = source::picture(h, pid, end, opening);
+    // Maximised windows can extend a resize border beyond the work area.
+    // Avoid rescaling the last frame by those few pixels during the handoff.
+    let end = picture.as_ref().map(|pic| pic.bounds).filter(|r| {
+        r.left.abs_diff(end.left) <= 24 && r.top.abs_diff(end.top) <= 24
+            && r.right.abs_diff(end.right) <= 24 && r.bottom.abs_diff(end.bottom) <= 24
+            && eligible(icon, *r)
+    }).unwrap_or(end);
     if !opening { winwatch::minimize(h); }
     let turn = winwatch::next_turn();
     let front = unsafe { GetForegroundWindow() }.0 as isize;
     let started = std::thread::Builder::new().name("dock genie".into()).spawn(move || {
-        render(picture.as_deref(), icon, end, opening, pace, id);
-        if opening && SERIAL.load(Ordering::Relaxed) == id && winwatch::pid_of(h) == pid && pid != 0
-            && unsafe { GetForegroundWindow() }.0 as isize == front && winwatch::is_minimised(h) {
-            winwatch::finish_genie(h, turn);
-        }
+        let mut requested = false;
+        render(picture.as_deref(), icon, end, opening, pace, id, || {
+            if requested || !opening || SERIAL.load(Ordering::Relaxed) != id
+                || winwatch::pid_of(h) != pid || pid == 0
+                || unsafe { GetForegroundWindow() }.0 as isize != front || !winwatch::is_minimised(h) {
+                return None;
+            }
+            requested = true;
+            // A slow app must not hold up the renderer or subsequent clicks.
+            if std::thread::Builder::new().name("dock restore".into())
+                .spawn(move || winwatch::finish_genie(h, turn)).is_err() {
+                winwatch::finish_genie(h, turn);
+            }
+            Some(h)
+        });
     });
     !opening || started.is_ok()
 }
@@ -142,7 +161,7 @@ mod tests {
             else if y < 245 { 0x176ea1 + x*32 }
             else if x%206 < 179 && y%64 < 42 { 0xb5e2ed } else { 0xf0f7fe }
         }).collect();
-        let pic = source::Image { w: 1060, h: 640, px };
+        let pic = source::Image { bounds: end, w: 1060, h: 640, px };
         gpu::animate(None, icon, end, true, 1., id).unwrap();
         for opening in [true, false, true, false] {
             gpu::animate(Some(&pic), icon, end, opening, 1., id).unwrap();
@@ -182,7 +201,14 @@ mod tests {
         gpu::animate(Some(&image), icon, r, false, 1., id).unwrap();
         let restored = source::picture(h, pid, r, true).expect("reverse");
         assert!(std::sync::Arc::ptr_eq(&restored, &image));
-        gpu::animate(Some(&restored), icon, r, true, 1., id).unwrap();
+        let mut calls = 0;
+        gpu::present(Some(&restored), icon, r, true, 1., id, &mut || {
+            calls += 1;
+            unsafe { let _ = ShowWindow(test.0, SW_SHOWNOACTIVATE); }
+            Some(h)
+        }).unwrap();
+        assert_eq!(calls, 1);
+        assert!(!winwatch::is_minimised(h));
         assert!(source::picture(h, pid, r, true).is_none());
     }
 
@@ -195,7 +221,12 @@ mod tests {
                 w!("PixelPerch   Texture   0123456789   Texture   PixelPerch"), WS_POPUP | WINDOW_STYLE(0x201),
                 10, 10, 620, 410, None, None, None, None).unwrap()
         });
-        unsafe { let _ = ShowWindow(test.0, SW_SHOWNOACTIVATE); }
+        // Wait for the new control to paint before asking for its pixels.
+        unsafe {
+            let _ = ShowWindow(test.0, SW_SHOWNOACTIVATE);
+            let _ = UpdateWindow(test.0);
+            DwmFlush().unwrap();
+        }
         assert!(source::read_window(test.0, r, true).is_some());
     }
 

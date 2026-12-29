@@ -4,7 +4,8 @@ cbuffer Frame : register(b0) {
     float4 windowRect;
     float t;
     float sheet;
-    float2 padding;
+    float visibility;
+    float padding;
 };
 Texture2D image : register(t0);
 SamplerState filtered : register(s0);
@@ -34,7 +35,7 @@ float4 tap(float2 pos) {
         rgb = float3(1., 1., 1.);
         opacity = .49 * smoothstep(0., 1./6., t) * (1. - smoothstep(.42, 1., t));
     }
-    float a = coverage * opacity;
+    float a = coverage * opacity * visibility;
     return float4(rgb * a, a);
 }
 
