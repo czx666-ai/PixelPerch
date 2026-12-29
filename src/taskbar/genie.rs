@@ -1,5 +1,5 @@
-//! A bottom dock lifts one continuous live preview along an arc. DWM owns the
-//! picture. Nothing is captured to disk or written to another app's window.
+//! Fold a window into its Dock button. Unavailable pixels use a clipped live preview.
+pub(super) mod warp;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -65,22 +65,6 @@ impl Drop for Popup {
     }
 }
 
-// Keep the picture in one surface. Lift slightly ahead of the horizontal
-// motion, then settle at the exact window bounds without overshooting.
-fn frame(icon: RectI, end: RectI, t: f32) -> RectI {
-    let p = smooth(t);
-    let lift = p + 0.52 * p * (1. - p);
-    let mix = |a: i32, b: i32, k: f32| (a as f32 + (b - a) as f32 * k).round() as i32;
-    let top = mix(icon.top, end.top, lift);
-    let left = mix(icon.left, end.left, p);
-    RectI {
-        left,
-        right: left + mix(icon.width(), end.width(), p),
-        top,
-        bottom: top + mix(icon.height(), end.height(), p),
-    }
-}
-
 fn paint(icon: RectI, end: RectI, src: Option<isize>, opening: bool, pace: f32, id: u64) -> Option<()> {
     let x = icon.left.min(end.left);
     let y = end.top;
@@ -99,17 +83,13 @@ fn paint(icon: RectI, end: RectI, src: Option<isize>, opening: bool, pace: f32, 
     };
     let mut path = Vec::with_capacity(2 * (ROWS + 1) as usize);
     let start = Instant::now();
-    let duration = if opening { 0.32 } else { 0.27 } * pace;
+    let duration = if opening { 0.44 } else { 0.39 } * pace;
     let mut shown = false;
     loop {
         if id != SERIAL.load(Ordering::Relaxed) { return None; }
         let clock = (start.elapsed().as_secs_f32() / duration).min(1.);
         let t = if opening { clock } else { 1. - clock };
-        if let Some(picture) = &preview {
-            let r = frame(icon, end, t);
-            let dest = RECT { left: r.left-x, top: r.top-y, right: r.right-x, bottom: r.bottom-y };
-            picture.place(dest, (255. * smooth(t * 3.5)) as u8).ok()?;
-        } else {
+        {
             let edge = |i| line(icon, end, i as f32 / ROWS as f32, t);
             path.clear();
             for i in 0..=ROWS {
@@ -127,8 +107,15 @@ fn paint(icon: RectI, end: RectI, src: Option<isize>, opening: bool, pace: f32, 
                     let _ = DeleteObject(region.into());
                     return None;
                 }
-                let alpha = (86. * smooth(t * 4.) * (1. - smooth((t - 0.42) / 0.58))) as u8;
-                SetLayeredWindowAttributes(popup.0, COLORREF(0), alpha, LWA_ALPHA).ok()?;
+                if let Some(picture) = &preview {
+                    let (l, r, a) = edge(0);
+                    let (ll, rr, b) = edge(ROWS);
+                    let dest = RECT { left: l.min(ll)-x, top: a-y, right: r.max(rr)-x, bottom: b-y };
+                    picture.place(dest, (255. * smooth(t * 5.)) as u8).ok()?;
+                } else {
+                    let alpha = (104. * smooth(t * 5.) * (1. - smooth((t - 0.52) / 0.48))) as u8;
+                    SetLayeredWindowAttributes(popup.0, COLORREF(0), alpha, LWA_ALPHA).ok()?;
+                }
             }
         }
         if !shown {
@@ -168,12 +155,15 @@ pub(super) fn window(h: isize, icon: Option<RectI>, opening: bool) -> bool {
     let Some(end) = end.filter(|r| eligible(icon, *r)) else { return false };
     let pace = super::pace();
     let id = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+    let pid = winwatch::pid_of(h);
+    let image = warp::picture(h, pid, end, opening);
     if !opening { winwatch::minimize(h); }
     let turn = winwatch::next_turn();
-    let pid = winwatch::pid_of(h);
     let front = unsafe { GetForegroundWindow() }.0 as isize;
     let started = std::thread::Builder::new().name("dock genie".into()).spawn(move || {
-        paint(icon, end, Some(h), opening, pace, id);
+        if image.as_ref().and_then(|img| warp::animate(img, icon, end, opening, pace, id)).is_none() {
+            paint(icon, end, Some(h), opening, pace, id);
+        }
         if opening && SERIAL.load(Ordering::Relaxed) == id && winwatch::pid_of(h) == pid && pid != 0
             && unsafe { GetForegroundWindow() }.0 as isize == front && winwatch::is_minimised(h) {
             winwatch::finish_genie(h, turn);
@@ -206,19 +196,6 @@ mod tests {
         }
         for opening in [false, true] {
             paint(icon, end, Some(test.0.0 as isize), opening, 1., id).expect("continuous DWM preview");
-        }
-    }
-
-    #[test]
-    fn preview_keeps_its_bounds_and_grows_continuously() {
-        assert_eq!(frame(ICON, APP, 0.), ICON);
-        assert_eq!(frame(ICON, APP, 1.), APP);
-        let mut last = ICON;
-        for i in 1..=240 {
-            let r = frame(ICON, APP, i as f32 / 240.);
-            assert!(r.width() >= last.width() && r.height() >= last.height());
-            assert!(r.top <= last.top && r.top >= APP.top);
-            last = r;
         }
     }
 

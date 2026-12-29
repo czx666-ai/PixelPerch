@@ -166,7 +166,7 @@ copies ask the newest release for `update-arm64.json`.
 `src/taskbar/`. A thread-local `Host` on the UI thread owns a `Bar` per screen.
 
 - **Genie fork** (`genie.rs`): a bottom dock opens a translucent sheet on
-  launch. Minimising and restoring use one DWM preview moving along an arc on a
+  launch. Minimising and restoring warp one window image (warp.rs) on a
   short-lived worker. Respect Windows animation preferences and keep the
   original window commands as the fallback. See GENIE.md for desktop tests.
 
