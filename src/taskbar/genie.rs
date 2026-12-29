@@ -1,15 +1,15 @@
-//! A bottom dock pulls a window out in horizontal strips. DWM owns the
+//! A bottom dock lifts one continuous live preview along an arc. DWM owns the
 //! picture. Nothing is captured to disk or written to another app's window.
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
-use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, w};
+use windows::core::w;
 
-use super::winwatch;
+use super::{peek::Thumb, winwatch};
 use crate::layout::RectI;
 
 const ROWS: i32 = 48;
@@ -65,10 +65,19 @@ impl Drop for Popup {
     }
 }
 
-struct Strip(isize);
-impl Drop for Strip {
-    fn drop(&mut self) {
-        unsafe { let _ = DwmUnregisterThumbnail(self.0); }
+// Keep the picture in one surface. Lift slightly ahead of the horizontal
+// motion, then settle at the exact window bounds without overshooting.
+fn frame(icon: RectI, end: RectI, t: f32) -> RectI {
+    let p = smooth(t);
+    let lift = p + 0.52 * p * (1. - p);
+    let mix = |a: i32, b: i32, k: f32| (a as f32 + (b - a) as f32 * k).round() as i32;
+    let top = mix(icon.top, end.top, lift);
+    let left = mix(icon.left, end.left, p);
+    RectI {
+        left,
+        right: left + mix(icon.width(), end.width(), p),
+        top,
+        bottom: top + mix(icon.height(), end.height(), p),
     }
 }
 
@@ -84,28 +93,25 @@ fn paint(icon: RectI, end: RectI, src: Option<isize>, opening: bool, pace: f32, 
         CreateWindowExW(flags | extra, w!("STATIC"), w!(""), WS_POPUP | WINDOW_STYLE(style),
                         x, y, width, height, None, None, None, None).ok()?
     });
-    let mut strips = Vec::new();
-    let mut size = windows::Win32::Foundation::SIZE::default();
-    if let Some(h) = src {
-        for i in 0..ROWS {
-            let s = Strip(unsafe { DwmRegisterThumbnail(popup.0, HWND(h as *mut _)).ok()? });
-            if i == 0 {
-                size = unsafe { DwmQueryThumbnailSourceSize(s.0).ok()? };
-                if size.cx < 1 || size.cy < ROWS { return None; }
-            }
-            strips.push(s);
-        }
-    }
+    let preview = match src {
+        Some(h) => Some(Thumb::new(popup.0, HWND(h as *mut _))?),
+        None => None,
+    };
+    let mut path = Vec::with_capacity(2 * (ROWS + 1) as usize);
     let start = Instant::now();
-    let duration = if opening { 0.36 } else { 0.29 } * pace;
+    let duration = if opening { 0.32 } else { 0.27 } * pace;
     let mut shown = false;
     loop {
         if id != SERIAL.load(Ordering::Relaxed) { return None; }
         let clock = (start.elapsed().as_secs_f32() / duration).min(1.);
         let t = if opening { clock } else { 1. - clock };
-        let edge = |i| line(icon, end, i as f32 / ROWS as f32, t);
-        if src.is_none() {
-            let mut path = Vec::with_capacity(2 * (ROWS + 1) as usize);
+        if let Some(picture) = &preview {
+            let r = frame(icon, end, t);
+            let dest = RECT { left: r.left-x, top: r.top-y, right: r.right-x, bottom: r.bottom-y };
+            picture.place(dest, (255. * smooth(t * 3.5)) as u8).ok()?;
+        } else {
+            let edge = |i| line(icon, end, i as f32 / ROWS as f32, t);
+            path.clear();
             for i in 0..=ROWS {
                 let (l, _, row) = edge(i);
                 path.push(POINT { x: l - x, y: row - y });
@@ -121,23 +127,8 @@ fn paint(icon: RectI, end: RectI, src: Option<isize>, opening: bool, pace: f32, 
                     let _ = DeleteObject(region.into());
                     return None;
                 }
-                let alpha = (126. * smooth(t * 6.) * (1. - smooth((t - 0.42) / 0.58))) as u8;
+                let alpha = (86. * smooth(t * 4.) * (1. - smooth((t - 0.42) / 0.58))) as u8;
                 SetLayeredWindowAttributes(popup.0, COLORREF(0), alpha, LWA_ALPHA).ok()?;
-            }
-        } else {
-            for (i, strip) in strips.iter().enumerate() {
-                let i = i as i32;
-                let (l, r, a) = edge(i);
-                let b = edge(i + 1).2;
-                let p = DWM_THUMBNAIL_PROPERTIES {
-                    dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-                    rcDestination: RECT { left: l-x, top: a-y, right: r-x, bottom: b.max(a+1)-y },
-                    rcSource: RECT { left: 0, top: size.cy*i/ROWS, right: size.cx, bottom: size.cy*(i+1)/ROWS },
-                    opacity: (255. * smooth(t * 5.)) as u8,
-                    fVisible: BOOL((b > a) as i32),
-                    ..Default::default()
-                };
-                unsafe { DwmUpdateThumbnailProperties(strip.0, &p).ok()?; }
             }
         }
         if !shown {
@@ -146,7 +137,6 @@ fn paint(icon: RectI, end: RectI, src: Option<isize>, opening: bool, pace: f32, 
         }
         if clock >= 1. { break; }
         unsafe { DwmFlush().ok()?; }
-        std::thread::sleep(Duration::from_millis(2));
     }
     Some(())
 }
@@ -215,12 +205,25 @@ mod tests {
             let _ = ShowWindow(test.0, SW_SHOWMINNOACTIVE);
         }
         for opening in [false, true] {
-            paint(icon, end, Some(test.0.0 as isize), opening, 1., id).expect("DWM strips");
+            paint(icon, end, Some(test.0.0 as isize), opening, 1., id).expect("continuous DWM preview");
         }
     }
 
     #[test]
-    fn strips_start_at_the_button_and_end_at_the_window() {
+    fn preview_keeps_its_bounds_and_grows_continuously() {
+        assert_eq!(frame(ICON, APP, 0.), ICON);
+        assert_eq!(frame(ICON, APP, 1.), APP);
+        let mut last = ICON;
+        for i in 1..=240 {
+            let r = frame(ICON, APP, i as f32 / 240.);
+            assert!(r.width() >= last.width() && r.height() >= last.height());
+            assert!(r.top <= last.top && r.top >= APP.top);
+            last = r;
+        }
+    }
+
+    #[test]
+    fn sheet_starts_at_the_button_and_ends_at_the_window() {
         assert_eq!(line(ICON, APP, 0., 0.), (-210, -162, 980));
         assert_eq!(line(ICON, APP, 1., 1.), (-1550, -400, 880));
         assert!(eligible(ICON, APP));
