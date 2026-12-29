@@ -79,22 +79,54 @@ impl Drop for Surface {
     }
 }
 
-fn read_window(hwnd: HWND, r: RectI) -> Option<Image> {
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn PrintWindow(hwnd: HWND, dc: HDC, flags: u32) -> i32;
+}
+
+pub(super) fn read_window(hwnd: HWND, r: RectI, full: bool) -> Option<Image> {
     let (w, h) = (r.width(), r.height());
     let mut dst = Surface::new(w, h)?;
     unsafe {
-        // Never copy the desktop, other windows, or a layered overlay.
-        let dc = GetWindowDC(Some(hwnd));
-        if dc.is_invalid() { return None; }
-        let done = BitBlt(dst.dc, 0, 0, w, h, Some(dc), 0, 0, SRCCOPY);
+        if full {
+            // PW_RENDERFULLCONTENT also asks for the composited client area.
+            if PrintWindow(hwnd, dst.dc, 2) == 0 { return None; }
+        } else {
+            let dc = GetWindowDC(Some(hwnd));
+            if dc.is_invalid() { return None; }
+            let done = BitBlt(dst.dc, 0, 0, w, h, Some(dc), 0, 0, SRCCOPY);
+            ReleaseDC(Some(hwnd), dc);
+            done.ok()?;
+        }
         let _ = GdiFlush();
-        ReleaseDC(Some(hwnd), dc);
-        done.ok()?;
     }
     let pixels = dst.pixels();
-    let first = pixels[0] & 0xffffff;
-    if pixels.iter().step_by(37).all(|v| v & 0xffffff == first) { return None; }
+    // A GPU window can return just a border around an empty client.
+    let center = &pixels[pixels.len()/8..pixels.len()*7/8];
+    let samples = center.chunks_exact(w as usize).step_by(7)
+        .flat_map(|row| row[row.len()/8..row.len()*7/8].iter().step_by(7));
+    let first = pixels[pixels.len()/2 + w as usize/2] & 0xffffff;
+    if samples.filter(|v| **v & 0xffffff != first).take(8).count() < 8 { return None; }
     Some(Image { w: w as usize, h: h as usize, px: pixels.to_vec() })
+}
+
+// A stuck client cannot spawn more workers or indefinitely block the dock.
+pub(super) fn full_content(h: isize, pid: u32, end: RectI) -> Option<Image> {
+    use std::sync::atomic::AtomicBool;
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::AcqRel) { return None; }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new().name("dock texture".into()).spawn(move || {
+        let hwnd = HWND(h as *mut _);
+        let mut affinity = 0;
+        let allowed = pid != 0 && winwatch::pid_of(h) == pid && !winwatch::is_minimised(h)
+            && !(unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_ok() && affinity != 0);
+        let pic = if allowed { read_window(hwnd, end, true) } else { None };
+        BUSY.store(false, Ordering::Release);
+        let _ = tx.send(pic);
+    });
+    if worker.is_err() { BUSY.store(false, Ordering::Release); return None; }
+    rx.recv_timeout(std::time::Duration::from_millis(45)).ok().flatten()
 }
 
 pub(super) fn picture(h: isize, pid: u32, end: RectI, opening: bool) -> Option<Arc<Image>> {
@@ -113,7 +145,13 @@ pub(super) fn picture(h: isize, pid: u32, end: RectI, opening: bool) -> Option<A
         });
     }
     expire(true);
-    let img = Arc::new(read_window(hwnd, end)?);
+    let app = winwatch::class_of(hwnd);
+    let pic = if app.starts_with("Chrome_WidgetWin") {
+        full_content(h, pid, end).or_else(|| read_window(hwnd, end, false))
+    } else {
+        read_window(hwnd, end, false).or_else(|| full_content(h, pid, end))
+    };
+    let img = Arc::new(pic?);
     LAST.with_borrow_mut(|slot| *slot = Some(Last {
         window: h, pid, at: Instant::now(), image: img.clone(),
     }));

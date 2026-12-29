@@ -1,21 +1,25 @@
-//! The GPU draws the original bend in one pass. Live strips cover unavailable textures.
+//! Draw the original curve on one GPU surface, including the fallback sheet.
 mod gpu;
 pub(super) fn warm() { gpu::warm(); }
 pub(super) mod source;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
-use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Foundation::{HWND, RECT};
+#[cfg(test)]
+use windows::Win32::Foundation::COLORREF;
+#[cfg(test)]
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, w};
+#[cfg(test)]
+use windows::core::w;
 
 use super::winwatch;
 use crate::layout::RectI;
 
+#[cfg(test)]
 const ROWS: i32 = 96;
-const MAX_BANDS: usize = 112;
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 fn smooth(x: f32) -> f32 {
@@ -68,156 +72,14 @@ impl Drop for Popup {
     }
 }
 
-struct Strip(isize);
-impl Drop for Strip {
-    fn drop(&mut self) {
-        unsafe { let _ = DwmUnregisterThumbnail(self.0); }
+fn render(pic: Option<&source::Image>, icon: RectI, end: RectI, opening: bool, pace: f32, id: u64) {
+    let result = gpu::animate(pic, icon, end, opening, pace, id);
+    if result.is_err() { crate::log::debug("Genie: GPU unavailable"); }
+    // Optional local diagnosis. No process names, titles or image data.
+    if std::env::var_os("PIXELPERCH_GENIE_DIAGNOSTICS").is_some() {
+        let status = if result.is_err() { "native" } else if pic.is_some() { "texture" } else { "sheet" };
+        let _ = std::fs::write(crate::config::data_dir().join("genie-path.txt"), status);
     }
-}
-
-// Keep source boundaries fixed across frames to avoid crawling text. The
-// shoulder and foot move less than the middle, so give the bend more samples.
-fn boundaries(n: usize, height: i32) -> Vec<i32> {
-    let mut cuts = vec![0];
-    for i in 1..n {
-        let p = i as f32 / n as f32;
-        let u = p + 0.88 * (p - smooth(p));
-        let ideal = (u * height as f32).round() as i32;
-        cuts.push(ideal.clamp(cuts[i-1]+1, height-(n-i) as i32));
-    }
-    cuts.push(height);
-    cuts
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-struct Band {
-    left: i32, right: i32, top: i32, bottom: i32,
-    from: i32, to: i32,
-}
-
-// Shared, exclusive boundaries. Merge identical runs and collect subpixel
-// slivers into the next visible band instead of discarding their source rows.
-fn plan(icon: RectI, end: RectI, t: f32, cuts: &[i32], out: &mut Vec<Band>) {
-    out.clear();
-    let h = *cuts.last().unwrap();
-    let mut top = line(icon, end, 0., t).2;
-    let last = line(icon, end, 1., t).2;
-    let mut from = 0;
-    for &cut in &cuts[1..] {
-        let bottom = line(icon, end, cut as f32 / h as f32, t).2;
-        if bottom <= top { continue; }
-        let to = if bottom == last { h } else { cut };
-        let mid = (from + to) as f32 / (2. * h as f32);
-        let (left, right, _) = line(icon, end, mid, t);
-        if let Some(prev) = out.last_mut()
-            && prev.left == left && prev.right == right {
-            prev.to = to;
-            prev.bottom = bottom;
-        } else {
-            out.push(Band { left, right, top, bottom, from, to });
-        }
-        top = bottom;
-        from = to;
-        if bottom == last { break; }
-    }
-}
-
-fn paint(icon: RectI, end: RectI, src: Option<isize>, opening: bool, pace: f32, id: u64) -> Option<()> {
-    let x = icon.left.min(end.left);
-    let y = end.top;
-    let width = icon.right.max(end.right) - x;
-    let height = icon.bottom.max(end.bottom) - y;
-    let flags = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
-    // Static's white fill is the translucent launch sheet until an app exists.
-    let (extra, style) = if src.is_some() { (WS_EX_NOREDIRECTIONBITMAP, 0) } else { (WS_EX_LAYERED, 6) };
-    let popup = Popup(unsafe {
-        CreateWindowExW(flags | extra, w!("STATIC"), w!(""), WS_POPUP | WINDOW_STYLE(style),
-                        x, y, width, height, None, None, None, None).ok()?
-    });
-    let mut strips = Vec::new();
-    let mut size = windows::Win32::Foundation::SIZE::default();
-    if let Some(h) = src {
-        let source = HWND(h as *mut _);
-        let first = Strip(unsafe { DwmRegisterThumbnail(popup.0, source).ok()? });
-        size = unsafe { DwmQueryThumbnailSourceSize(first.0).ok()? };
-        if size.cx < 1 || size.cy < 1 { return None; }
-        strips.push(first);
-        let count = (end.height() as usize / 7).clamp(72, MAX_BANDS).min(size.cy as usize);
-        for _ in 1..count {
-            if id != SERIAL.load(Ordering::Relaxed) { return None; }
-            let Ok(handle) = (unsafe { DwmRegisterThumbnail(popup.0, source) }) else { break };
-            strips.push(Strip(handle));
-        }
-        if strips.len() < 2 { return None; }
-    }
-    let cuts = boundaries(strips.len(), size.cy);
-    let mut path = Vec::with_capacity(2 * (ROWS + 1) as usize);
-    let mut bands = Vec::with_capacity(strips.len());
-    let mut prior = Vec::with_capacity(strips.len());
-    let mut prior_opacity = 0;
-    #[cfg(test)]
-    let mut samples = Vec::new();
-    let start = Instant::now();
-    let duration = if opening { 0.36 } else { 0.29 } * pace;
-    let mut shown = false;
-    loop {
-        if id != SERIAL.load(Ordering::Relaxed) { return None; }
-        let clock = (start.elapsed().as_secs_f32() / duration).min(1.);
-        let t = if opening { clock } else { 1. - clock };
-        let edge = |i| line(icon, end, i as f32 / ROWS as f32, t);
-        if src.is_none() {
-            path.clear();
-            for i in 0..=ROWS {
-                let (l, _, row) = edge(i);
-                path.push(POINT { x: l - x, y: row - y });
-            }
-            for i in (0..=ROWS).rev() {
-                let (_, r, row) = edge(i);
-                path.push(POINT { x: r - x, y: row - y });
-            }
-            unsafe {
-                let region = CreatePolygonRgn(&path, WINDING);
-                if region.is_invalid() { return None; }
-                if SetWindowRgn(popup.0, Some(region), true) == 0 {
-                    let _ = DeleteObject(region.into());
-                    return None;
-                }
-                let alpha = (126. * smooth(t * 6.) * (1. - smooth((t - 0.42) / 0.58))) as u8;
-                SetLayeredWindowAttributes(popup.0, COLORREF(0), alpha, LWA_ALPHA).ok()?;
-            }
-        } else {
-            plan(icon, end, t, &cuts, &mut bands);
-            let opacity = (255. * smooth(t * 5.)) as u8;
-            for (i, band) in bands.iter().enumerate() {
-                if prior_opacity == opacity && prior.get(i) == Some(band) { continue; }
-                let p = DWM_THUMBNAIL_PROPERTIES {
-                    dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-                    rcDestination: RECT { left: band.left-x, top: band.top-y, right: band.right-x, bottom: band.bottom-y },
-                    rcSource: RECT { left: 0, top: band.from, right: size.cx, bottom: band.to },
-                    opacity, fVisible: BOOL(1), ..Default::default()
-                };
-                unsafe { DwmUpdateThumbnailProperties(strips[i].0, &p).ok()?; }
-            }
-            for i in bands.len()..prior.len() {
-                let p = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_VISIBLE, fVisible: BOOL(0), ..Default::default() };
-                unsafe { DwmUpdateThumbnailProperties(strips[i].0, &p).ok()?; }
-            }
-            std::mem::swap(&mut bands, &mut prior);
-            prior_opacity = opacity;
-        }
-        if !shown {
-            unsafe { let _ = ShowWindow(popup.0, SW_SHOWNOACTIVATE); }
-            shown = true;
-        }
-        unsafe { DwmFlush().ok()?; }
-        #[cfg(test)]
-        samples.push(start.elapsed().as_micros());
-        if clock >= 1. { break; }
-    }
-    #[cfg(test)]
-    println!("{} bands, {} frames in {} us, longest interval {} us", strips.len(), samples.len(),
-        start.elapsed().as_micros(), samples.windows(2).map(|a| a[1]-a[0]).max().unwrap_or(0));
-    Some(())
 }
 
 pub(super) fn launch(icon: RectI, screen: RectI) {
@@ -228,9 +90,7 @@ pub(super) fn launch(icon: RectI, screen: RectI) {
         let pace = super::pace();
         let id = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = std::thread::Builder::new().name("launch sheet".into()).spawn(move || {
-            if gpu::animate(None, icon, end, true, pace, id).is_err() {
-                paint(icon, end, None, true, pace, id);
-            }
+            render(None, icon, end, true, pace, id);
         });
     }
 }
@@ -255,9 +115,7 @@ pub(super) fn window(h: isize, icon: Option<RectI>, opening: bool) -> bool {
     let turn = winwatch::next_turn();
     let front = unsafe { GetForegroundWindow() }.0 as isize;
     let started = std::thread::Builder::new().name("dock genie".into()).spawn(move || {
-        if !picture.as_deref().is_some_and(|pic| gpu::animate(Some(pic), icon, end, opening, pace, id).is_ok()) {
-            paint(icon, end, Some(h), opening, pace, id);
-        }
+        render(picture.as_deref(), icon, end, opening, pace, id);
         if opening && SERIAL.load(Ordering::Relaxed) == id && winwatch::pid_of(h) == pid && pid != 0
             && unsafe { GetForegroundWindow() }.0 as isize == front && winwatch::is_minimised(h) {
             winwatch::finish_genie(h, turn);
@@ -271,27 +129,6 @@ mod tests {
     use super::*;
     const ICON: RectI = RectI { left: -210, right: -162, top: 980, bottom: 1028 };
     const APP: RectI = RectI { left: -1550, right: -400, top: 120, bottom: 880 };
-
-    #[test]
-    #[ignore = "shows a temporary test window on the desktop"]
-    fn desktop_composes_both_effects() {
-        let icon = RectI { left: 510, right: 558, top: 620, bottom: 668 };
-        let end = RectI { left: 140, right: 760, top: 110, bottom: 520 };
-        let id = SERIAL.load(Ordering::Relaxed);
-        paint(icon, end, None, true, 1., id).expect("launch sheet");
-        let test = Popup(unsafe {
-            CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!(""),
-                WS_POPUP | WINDOW_STYLE(6), 140, 110, 620, 410, None, None, None, None).unwrap()
-        });
-        unsafe {
-            let _ = ShowWindow(test.0, SW_SHOWNOACTIVATE);
-            DwmFlush().unwrap();
-            let _ = ShowWindow(test.0, SW_SHOWMINNOACTIVE);
-        }
-        for opening in [false, true] {
-            paint(icon, end, Some(test.0.0 as isize), opening, 1., id).expect("DWM strips");
-        }
-    }
 
     #[test]
     #[ignore = "animates a generated test pattern on the desktop"]
@@ -350,34 +187,16 @@ mod tests {
     }
 
     #[test]
-    fn every_source_and_destination_row_is_used_once() {
-        for h in [144, 410, 760, 1080, 2160] {
-            let cuts = boundaries(MAX_BANDS.min(h as usize), h);
-            let mut bands = Vec::new();
-            for k in 0..=120 {
-                let t = k as f32 / 120.;
-                plan(ICON, APP, t, &cuts, &mut bands);
-                assert_eq!(bands[0].from, 0);
-                assert_eq!(bands.last().unwrap().to, h);
-                assert_eq!(bands[0].top, line(ICON, APP, 0., t).2);
-                assert_eq!(bands.last().unwrap().bottom, line(ICON, APP, 1., t).2);
-                assert!(bands.iter().all(|b| b.to > b.from && b.bottom > b.top && b.right > b.left));
-                assert!(bands.windows(2).all(|b| b[0].to == b[1].from && b[0].bottom == b[1].top));
-            }
-        }
-    }
-
-    #[test]
-    fn bend_has_smaller_steps_than_the_original_48_strips() {
-        let mut bands = Vec::new();
-        let mut jump = |cuts: &[i32]| {
-            plan(ICON, APP, 0.5, cuts, &mut bands);
-            bands.windows(2).map(|p| p[0].left.abs_diff(p[1].left)).max().unwrap()
-        };
-        let old = jump(&(0..=48).map(|i| i*760/48).collect::<Vec<_>>());
-        let new = jump(&boundaries(760 / 7, 760));
-        println!("midpoint maximum horizontal step {old} -> {new} px");
-        assert!(new * 2 < old);
+    #[ignore = "renders a disposable text control"]
+    fn print_window_reads_client_pixels() {
+        let r = RectI { left: 10, right: 630, top: 10, bottom: 420 };
+        let test = Popup(unsafe {
+            CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"),
+                w!("PixelPerch   Texture   0123456789   Texture   PixelPerch"), WS_POPUP | WINDOW_STYLE(0x201),
+                10, 10, 620, 410, None, None, None, None).unwrap()
+        });
+        unsafe { let _ = ShowWindow(test.0, SW_SHOWNOACTIVATE); }
+        assert!(source::read_window(test.0, r, true).is_some());
     }
 
     #[test]
