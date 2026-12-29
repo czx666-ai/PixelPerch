@@ -1,5 +1,7 @@
-//! A bottom dock pulls a window out in horizontal strips. DWM owns the
-//! picture. Nothing is captured to disk or written to another app's window.
+//! The GPU draws the original bend in one pass. Live strips cover unavailable textures.
+mod gpu;
+pub(super) fn warm() { gpu::warm(); }
+pub(super) mod source;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -226,7 +228,9 @@ pub(super) fn launch(icon: RectI, screen: RectI) {
         let pace = super::pace();
         let id = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = std::thread::Builder::new().name("launch sheet".into()).spawn(move || {
-            paint(icon, end, None, true, pace, id);
+            if gpu::animate(None, icon, end, true, pace, id).is_err() {
+                paint(icon, end, None, true, pace, id);
+            }
         });
     }
 }
@@ -245,12 +249,15 @@ pub(super) fn window(h: isize, icon: Option<RectI>, opening: bool) -> bool {
     let Some(end) = end.filter(|r| eligible(icon, *r)) else { return false };
     let pace = super::pace();
     let id = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+    let pid = winwatch::pid_of(h);
+    let picture = source::picture(h, pid, end, opening);
     if !opening { winwatch::minimize(h); }
     let turn = winwatch::next_turn();
-    let pid = winwatch::pid_of(h);
     let front = unsafe { GetForegroundWindow() }.0 as isize;
     let started = std::thread::Builder::new().name("dock genie".into()).spawn(move || {
-        paint(icon, end, Some(h), opening, pace, id);
+        if !picture.as_deref().is_some_and(|pic| gpu::animate(Some(pic), icon, end, opening, pace, id).is_ok()) {
+            paint(icon, end, Some(h), opening, pace, id);
+        }
         if opening && SERIAL.load(Ordering::Relaxed) == id && winwatch::pid_of(h) == pid && pid != 0
             && unsafe { GetForegroundWindow() }.0 as isize == front && winwatch::is_minimised(h) {
             winwatch::finish_genie(h, turn);
@@ -284,6 +291,62 @@ mod tests {
         for opening in [false, true] {
             paint(icon, end, Some(test.0.0 as isize), opening, 1., id).expect("DWM strips");
         }
+    }
+
+    #[test]
+    #[ignore = "animates a generated test pattern on the desktop"]
+    fn desktop_gpu_warps_pattern() {
+        let icon = RectI { left: 914, right: 962, top: 760, bottom: 808 };
+        let end = RectI { left: 90, right: 1150, top: 70, bottom: 710 };
+        let id = SERIAL.load(Ordering::Relaxed);
+        let px = (0..1060*640).map(|i| {
+            let (x,y) = (i%1060, i/1060);
+            if y < 42 { 0x263055 } else if x < 182 { 0x424b7e }
+            else if y < 245 { 0x176ea1 + x*32 }
+            else if x%206 < 179 && y%64 < 42 { 0xb5e2ed } else { 0xf0f7fe }
+        }).collect();
+        let pic = source::Image { w: 1060, h: 640, px };
+        gpu::animate(None, icon, end, true, 1., id).unwrap();
+        for opening in [true, false, true, false] {
+            gpu::animate(Some(&pic), icon, end, opening, 1., id).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "shows a disposable patterned window and exercises its actual window DC"]
+    fn desktop_reads_and_reopens_test_window() {
+        use windows::Win32::Foundation::HWND;
+        let r = RectI { left: 140, right: 760, top: 110, bottom: 520 };
+        let icon = RectI { left: 510, right: 558, top: 620, bottom: 668 };
+        let id = SERIAL.load(Ordering::Relaxed);
+        let test = Popup(unsafe {
+            CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                w!("STATIC"), w!(""), WS_POPUP | WINDOW_STYLE(6), r.left, r.top,
+                r.width(), r.height(), None, None, None, None).unwrap()
+        });
+        let h = test.0.0 as isize;
+        let pid = winwatch::pid_of(h);
+        unsafe {
+            let _ = ShowWindow(test.0, SW_SHOWNOACTIVATE);
+            let _ = UpdateWindow(test.0);
+            let dc = GetDC(Some(test.0));
+            for i in 0..8 {
+                let brush = CreateSolidBrush(COLORREF(0xb24411+i*0x070900));
+                let rect = RECT { left: 12, right: 580, top: i as i32 * 48, bottom: i as i32 * 48 + 35 };
+                FillRect(dc, &rect, brush);
+                let _ = DeleteObject(brush.into());
+            }
+            ReleaseDC(Some(test.0), dc);
+            DwmFlush().unwrap();
+        }
+        let image = source::picture(h, pid, r, false).expect("window pixels");
+        assert_eq!(image.px[20*620+30] & 0xffffff, 0x1144b2);
+        unsafe { let _ = ShowWindow(HWND(h as *mut _), SW_SHOWMINNOACTIVE); }
+        gpu::animate(Some(&image), icon, r, false, 1., id).unwrap();
+        let restored = source::picture(h, pid, r, true).expect("reverse");
+        assert!(std::sync::Arc::ptr_eq(&restored, &image));
+        gpu::animate(Some(&restored), icon, r, true, 1., id).unwrap();
+        assert!(source::picture(h, pid, r, true).is_none());
     }
 
     #[test]

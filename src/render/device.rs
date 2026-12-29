@@ -29,7 +29,7 @@ pub fn works() -> bool {
     create_d3d().is_ok()
 }
 
-fn create_d3d() -> Result<ID3D11Device> {
+pub(crate) fn create_d3d() -> Result<ID3D11Device> {
     unsafe {
         // Integrated GPU first, so the NVIDIA GPU can stay asleep.
         let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;

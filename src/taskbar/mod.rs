@@ -572,6 +572,7 @@ pub fn on_displays_changed() {
 
 /// Takes the bars down and gives Windows' taskbar back.
 pub fn shutdown() {
+    genie::source::expire(true);
     run(Deferred::Shutdown);
 }
 
@@ -1130,6 +1131,7 @@ impl Host {
     }
 
     fn tick(&mut self) {
+        genie::source::expire(false);
         // Explorer may have taken its strip back without a word.
         self.keep_space();
         self.battery = crate::controls::system::battery();
@@ -1300,6 +1302,7 @@ impl Host {
         }
         self.unwatch_tasks();
         if let Some(f) = first {
+            genie::warm();
             SHELL_MSG.set(winwatch::start(HWND(f as *mut _)));
             pins::watch_windows_pins(f);
             net::watch(f);
