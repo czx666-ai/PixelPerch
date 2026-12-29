@@ -587,7 +587,10 @@ impl Host {
     pub(super) fn click_task(&mut self, i: usize, g: usize, anchor: Option<RectI>) {
         let Some(group) = self.bar_groups(i).get(g).cloned() else { return };
         match click_action(&group, self.tasks.active(), winwatch::is_minimised) {
-            TaskClick::Launch => self.launch_group(&group),
+            TaskClick::Launch => {
+                if let Some(icon) = anchor { super::genie::launch(icon, self.bars[i].monitor.rect); }
+                self.launch_group(&group);
+            }
             TaskClick::Activate(h) => self.bring(h, i),
             TaskClick::Minimize(h) => self.tuck_away(h, i),
             TaskClick::Choose => self.choose_window(i, g, &group.key, anchor),
@@ -1269,13 +1272,13 @@ impl Host {
     /// Brings window `h` forward, out of its button when it is minimised.
     pub(super) fn bring(&mut self, h: isize, bar: usize) {
         self.note_button(h, bar);
-        winwatch::activate(h);
+        if !super::genie::window(h, self.button_of(h), true) { winwatch::activate(h); }
     }
 
     /// Minimises window `h` into its button.
     fn tuck_away(&mut self, h: isize, bar: usize) {
         self.note_button(h, bar);
-        winwatch::minimize(h);
+        if !super::genie::window(h, self.button_of(h), false) { winwatch::minimize(h); }
     }
 
     /// Whether `h` is one of our own windows (their activation isn't a

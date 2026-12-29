@@ -219,7 +219,7 @@ struct Past {
     at: u64,
 }
 
-fn pid_of(h: isize) -> u32 {
+pub(super) fn pid_of(h: isize) -> u32 {
     let mut p = 0u32;
     unsafe { GetWindowThreadProcessId(HWND(h as *mut _), Some(&mut p)) };
     p
@@ -243,7 +243,7 @@ pub fn activate(h: isize) {
 /// Counts the windows that were chosen: only the last one comes in front.
 static TURN: AtomicU64 = AtomicU64::new(0);
 
-fn next_turn() -> u64 {
+pub(super) fn next_turn() -> u64 {
     TURN.fetch_add(1, Ordering::Relaxed) + 1
 }
 
@@ -374,6 +374,10 @@ pub fn comes_back_fullscreen(hwnd: HWND) -> bool {
 ///
 /// Each step can wait for the program: once another window was chosen
 /// meanwhile (`turn` is over), this one no longer comes in front of it.
+pub(super) fn finish_genie(h: isize, turn: u64) {
+    if TURN.load(Ordering::Relaxed) == turn { bring_forward(h, turn); }
+}
+
 fn bring_forward(h: isize, turn: u64) {
     let over = || TURN.load(Ordering::Relaxed) != turn;
     let hwnd = HWND(h as *mut _);

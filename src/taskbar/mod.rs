@@ -19,6 +19,7 @@ pub mod badges;
 pub mod bar;
 mod bin;
 mod buttons;
+mod genie;
 pub mod clock;
 mod drag;
 pub mod drop;

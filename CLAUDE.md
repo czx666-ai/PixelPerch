@@ -165,6 +165,11 @@ copies ask the newest release for `update-arm64.json`.
 
 `src/taskbar/`. A thread-local `Host` on the UI thread owns a `Bar` per screen.
 
+- **Genie fork** (`genie.rs`): a bottom dock opens a translucent sheet on
+  launch. Minimising and restoring use 48 cropped DWM thumbnails on a
+  short-lived worker. Respect Windows animation preferences and keep the
+  original window commands as the fallback. See GENIE.md for desktop tests.
+
 - **Speed** (`[taskbar] speed`): `IslandVisual::set_pace` scales its springs
   and fades; the bars get it from the config, popups from the thread-local
   `taskbar::pace()`, the zoom from `Lens::step(pace)`.
