@@ -38,7 +38,7 @@ fn line(icon: RectI, end: RectI, u: f32, t: f32) -> (i32, i32, i32) {
 
 fn eligible(icon: RectI, end: RectI) -> bool {
     icon.width() > 0 && icon.height() > 0 && end.height() >= 140 && end.width() >= 160
-        && icon.top >= end.bottom - 32 && icon.left.abs_diff(end.left) < 16384
+        && icon.top > end.top && end.bottom <= icon.bottom + icon.height().max(32) && icon.left.abs_diff(end.left) < 16384
         && icon.top.abs_diff(end.top) < 16384 && end.width() < 16384
 }
 
@@ -228,6 +228,14 @@ mod tests {
             DwmFlush().unwrap();
         }
         assert!(source::read_window(test.0, r, true).is_some());
+    }
+
+    #[test]
+    fn maximised_windows_can_overlap_the_auto_hidden_dock() {
+        let icon = RectI { left: 800, top: 1008, right: 864, bottom: 1072 };
+        let app = RectI { left: -8, top: -8, right: 1928, bottom: 1088 };
+        assert!(eligible(icon, app));
+        assert!(!eligible(icon, RectI { bottom: 2000, ..app }));
     }
 
     #[test]

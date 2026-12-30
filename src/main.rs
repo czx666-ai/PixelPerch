@@ -115,6 +115,8 @@ fn run() -> Result<()> {
 
         // Before anything reads the files it brings.
         backup::finish();
+        // Seed only a new portable profile. Never overwrite an existing choice.
+        seed_genie(&config::config_path());
 
         // A run that ended without restoring Windows' taskbar left a marker.
         // With the dock on, it takes over the taskbar as it is, still hidden.
@@ -147,4 +149,27 @@ fn run() -> Result<()> {
         }
         Ok(())
     }
+}
+
+fn seed_genie(path: &std::path::Path) {
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::File::create_new(path) {
+        if let Err(e) = file.write_all(include_bytes!("genie-defaults.toml")) {
+            log::debug(&format!("Genie defaults: {e}"));
+        }
+    }
+}
+
+#[test]
+fn genie_defaults_are_valid_and_keep_existing_settings() {
+    let c = config::parse(include_str!("genie-defaults.toml")).unwrap();
+    assert!(c.taskbar.enabled && c.taskbar.autohide && c.taskbar.zoom);
+    assert!(c.taskbar.pinned.is_none());
+    let path = std::env::temp_dir().join(format!("genie-test-{}.toml", std::process::id()));
+    seed_genie(&path);
+    assert_eq!(std::fs::read(&path).unwrap(), include_bytes!("genie-defaults.toml"));
+    std::fs::write(&path, "[taskbar]\nenabled=false").unwrap();
+    seed_genie(&path);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[taskbar]\nenabled=false");
+    let _ = std::fs::remove_file(path);
 }

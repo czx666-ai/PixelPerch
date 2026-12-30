@@ -1272,13 +1272,13 @@ impl Host {
     /// Brings window `h` forward, out of its button when it is minimised.
     pub(super) fn bring(&mut self, h: isize, bar: usize) {
         self.note_button(h, bar);
-        if !super::genie::window(h, self.button_of(h), true) { winwatch::activate(h); }
+        if self.side != geometry::Side::Bottom || !super::genie::window(h, self.button_of(h), true) { winwatch::activate(h); }
     }
 
     /// Minimises window `h` into its button.
     fn tuck_away(&mut self, h: isize, bar: usize) {
         self.note_button(h, bar);
-        if !super::genie::window(h, self.button_of(h), false) { winwatch::minimize(h); }
+        if self.side != geometry::Side::Bottom || !super::genie::window(h, self.button_of(h), false) { winwatch::minimize(h); }
     }
 
     /// Whether `h` is one of our own windows (their activation isn't a

@@ -1,0 +1,48 @@
+[taskbar]
+enabled = true
+shape = "island"
+edge = "bottom"
+autohide = true
+zoom = true
+hide = "maximized"
+start_logo = "windows"
+start_opens = "pixelperch"
+search_opens = "pixelperch"
+ime = true
+clock = false
+wheel_volume = true
+recycle_bin = true
+desktop = true
+icons = 140
+height = 52
+compact_status_icons = true
+
+[general]
+alt_tab = "pixelperch"
+
+[island]
+fullscreen_clock = false
+dodge = "slim"
+idle = "clock"
+clock_date = "short"
+music_title = true
+opacity = 20
+solid = false
+shape = "floating"
+collapsed_w = 214
+collapsed_h = 33
+clock_size = 130
+radius_collapsed = 13
+expanded_w = 580
+top_offset = 10
+
+[popups]
+bluetooth_gone = true
+wifi = true
+
+[music]
+lyrics = true
+closed_lyrics = true
+tint = true
+clock = true
+icons_only = true

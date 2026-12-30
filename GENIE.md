@@ -17,15 +17,6 @@
 
 ## Build
 
-Use the upstream Rust MSVC toolchain and run `cargo build --release --locked`. Copy the executable into an empty folder. In data/config.toml set the following.
-
-```toml
-[taskbar]
-enabled = true
-shape = "island"
-edge = "bottom"
-autohide = false
-zoom = true
-```
+Use the upstream Rust MSVC toolchain and run `cargo build --release --locked`. Copy the executable into an empty folder. A fresh profile starts with the bundled [Genie preset](src/genie-defaults.toml). Existing config.toml files are preserved.
 
 Run `cargo test taskbar::` for the ordinary tests. On an interactive desktop, `cargo test taskbar::genie:: -- --include-ignored --test-threads=1` also exercises DWM with a disposable window.
